@@ -3,8 +3,10 @@ import json
 import os
 import sys
 import threading
+import time
 import winreg
 import ctypes
+from ctypes import wintypes
 from tkcalendar import Calendar
 from tkinter import messagebox
 from datetime import datetime
@@ -15,10 +17,40 @@ APPDATA = os.path.join(os.environ["APPDATA"], "Kahatsa")
 os.makedirs(APPDATA, exist_ok=True)
 DATA_FILE = os.path.join(APPDATA, "recordatorios.json")
 
-mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "KahatsaMutex")
-if ctypes.windll.kernel32.GetLastError()==183:
-    ctypes.windll.kernel32.CloseHandle(mutex)
+# --- Instancia única + señal para mostrar la ventana de la instancia ya abierta ---
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+k32.CreateMutexW.restype = wintypes.HANDLE
+k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+k32.CreateEventW.restype = wintypes.HANDLE
+k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+k32.OpenEventW.restype = wintypes.HANDLE
+k32.SetEvent.argtypes = [wintypes.HANDLE]
+k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+k32.WaitForSingleObject.restype = wintypes.DWORD
+k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+ERROR_ALREADY_EXISTS = 183
+EVENT_MODIFY_STATE = 0x0002
+WAIT_OBJECT_0 = 0
+SHOW_EVENT_NAME = "KahatsaShowWindowEvent"
+
+mutex = k32.CreateMutexW(None, False, "KahatsaMutex")
+if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+    # Ya hay una instancia corriendo (probablemente oculta en la bandeja):
+    # se le pide que muestre su ventana principal y esta instancia se cierra.
+    for _ in range(20):
+        evt = k32.OpenEventW(EVENT_MODIFY_STATE, False, SHOW_EVENT_NAME)
+        if evt:
+            k32.SetEvent(evt)
+            k32.CloseHandle(evt)
+            break
+        time.sleep(0.1)
+    k32.CloseHandle(mutex)
     sys.exit(0)
+
+# Evento (auto-reset) que las nuevas ejecuciones activan para pedir "mostrar ventana"
+show_event = k32.CreateEventW(None, False, False, SHOW_EVENT_NAME)
 
 def load_reminders():
     if os.path.exists(DATA_FILE):
@@ -75,6 +107,16 @@ class ReminderApp(tk.Tk):
         self.check_reminders()
         self.protocol("WM_DELETE_WINDOW", self.hide_window)
         self.after(0, self.create_tray_icon)
+        threading.Thread(target=self.listen_for_show_signal, daemon=True).start()
+
+    def listen_for_show_signal(self):
+        """Espera la señal de una segunda ejecución y muestra la ventana principal."""
+        while True:
+            if k32.WaitForSingleObject(show_event, 1000) == WAIT_OBJECT_0:
+                try:
+                    self.show_window()
+                except Exception:
+                    break  # la aplicación ya se cerró
 
     def build_ui(self):
         t = self.temas[self.tema_actual]
@@ -190,15 +232,22 @@ class ReminderApp(tk.Tk):
         header = tk.Frame(card, bg=header_bg, cursor="hand2")
         header.pack(fill="x")
 
-        left = tk.Frame(header, bg=header_bg)
-        left.pack(side="left", padx=12, pady=10)
-        tk.Label(left, text=reminder["title"], font=("Arial", 13, "bold"),
-                 bg=header_bg, fg=t["texto_principal"]).pack(anchor="w")
-        tk.Label(left, text=reminder["datetime"], font=("Arial", 11),
-                 bg=header_bg, fg=t["texto_secundario"]).pack(anchor="w")
-
+        # El lado derecho (borrar / flecha) se empaqueta PRIMERO para que
+        # siempre reserve su espacio, sin importar el largo del título.
         right = tk.Frame(header, bg=header_bg)
         right.pack(side="right", padx=12)
+
+        left = tk.Frame(header, bg=header_bg)
+        left.pack(side="left", fill="x", expand=True, padx=12, pady=10)
+        title_label = tk.Label(left, text=reminder["title"], font=("Arial", 13, "bold"),
+                               bg=header_bg, fg=t["texto_principal"],
+                               justify="left", anchor="w", wraplength=330)
+        title_label.pack(anchor="w", fill="x")
+        tk.Label(left, text=reminder["datetime"], font=("Arial", 11),
+                 bg=header_bg, fg=t["texto_secundario"]).pack(anchor="w")
+        # El título salta de línea según el ancho realmente disponible
+        left.bind("<Configure>",
+                  lambda e, lbl=title_label: lbl.config(wraplength=max(e.width, 50)))
 
         arrow = "▲" if is_expanded else "▼"
         trash_btn = tk.Button(right, text="🗑", font=("Arial", 13), bg=header_bg,
@@ -238,13 +287,22 @@ class ReminderApp(tk.Tk):
             f"¿Eliminar '{reminder['title']}'?"
         )
         if confirm:
-            reminder_id = f"{reminder['title']}|{reminder['datetime']}"
-            self.reminders_shown = [r for r in self.reminders_shown if r != reminder_id]
-            REMINDERS.pop(index)
-            self.expanded.pop(index, None)
-            save_reminders(self.tema_actual)
-            self.render_list()
-            self.update_stats()
+            self.remove_reminder(reminder)
+
+    def remove_reminder(self, reminder):
+        """Borra un recordatorio (sin pedir confirmación) y refresca la interfaz."""
+        for i, r in enumerate(REMINDERS):
+            if r is reminder:
+                REMINDERS.pop(i)
+                # Reajusta los índices de las tarjetas expandidas
+                self.expanded = {(k if k < i else k - 1): v
+                                 for k, v in self.expanded.items() if k != i}
+                break
+        reminder_id = f"{reminder['title']}|{reminder['datetime']}"
+        self.reminders_shown = [r for r in self.reminders_shown if r != reminder_id]
+        save_reminders(self.tema_actual)
+        self.render_list()
+        self.update_stats()
 
     def open_add_window(self):
         t = self.temas[self.tema_actual]
@@ -433,6 +491,18 @@ class ReminderApp(tk.Tk):
                               command=win.destroy)
         close_btn.pack()
 
+        def close_and_delete():
+            win.destroy()
+            self.remove_reminder(reminder)
+
+        delete_btn = tk.Button(center, text="Cerrar y borrar",
+                               font=("Arial", 13), width=20,
+                               bg=t["bg_tarjeta"], fg=t["texto_secundario"],
+                               relief="flat", cursor="hand2",
+                               state="disabled", pady=10,
+                               command=close_and_delete)
+        delete_btn.pack(pady=(10, 0))
+
         def countdown(seconds):
             if seconds > 0:
                 close_btn.config(text=f"Cerrar ({seconds})")
@@ -442,6 +512,12 @@ class ReminderApp(tk.Tk):
                     text="Cerrar",
                     state="normal",
                     bg="#1e40af",
+                    fg="#ffffff",
+                    cursor="hand2"
+                )
+                delete_btn.config(
+                    state="normal",
+                    bg="#dc2626",
                     fg="#ffffff",
                     cursor="hand2"
                 )
@@ -530,8 +606,15 @@ class ReminderApp(tk.Tk):
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
     def show_window(self):
-        self.after(0, self.deiconify)
-        self.after(0, self.lift)
+        def _show():
+            self.deiconify()
+            self.state("normal")
+            self.lift()
+            # Truco de Windows: pasar por "topmost" asegura que quede al frente
+            self.attributes("-topmost", True)
+            self.after(200, lambda: self.attributes("-topmost", False))
+            self.focus_force()
+        self.after(0, _show)
 
     def quit_app(self):
         self.tray_icon.stop()
